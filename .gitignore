@@ -1,0 +1,5 @@
+__pycache__/
+/.git-local/
+/*.bundle
+/.rtorrent.rc
+*.torrent

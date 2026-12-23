@@ -1,0 +1,379 @@
+#!/usr/bin/python3 -I
+"""Isolated builder and updater for the local rTorrent systemd service."""
+import datetime as dt
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import socket
+import stat
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import time
+import xmlrpc.client
+
+BASE = Path('/opt/rtorrent-auto')
+STATE = Path('/var/lib/rtorrent-update')
+SELF = '/usr/local/libexec/rtorrent-update'
+REPO = 'rakshasa/rtorrent'
+DEBIAN_BIN = Path('/usr/bin/rtorrent')
+SERVICE = Path('/etc/systemd/system/rtorrent.service')
+CONFIG = '/home/rtorrent/.rtorrent.rc'
+PORT = 16153
+BUILD_USER = 'rtorrent-build'
+VERSION = r'[0-9]+\.[0-9]+\.[0-9]+'
+LIB = r'libtorrent\.so\.[0-9]+'
+
+def require(ok, msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+def out(*args):
+    return sp.check_output(args, text=True).strip()
+
+def rpc(address, name):
+    body = xmlrpc.client.dumps(('',), methodname=name).encode()
+    hdr = b'CONTENT_LENGTH\0' + str(len(body)).encode() + b'\0SCGI\x001\0REQUEST_METHOD\0POST\0REQUEST_URI\0/RPC2\0'
+    with socket.socket(socket.AF_UNIX if isinstance(address, str) else socket.AF_INET) as s:
+        s.settimeout(3)
+        s.connect(address)
+        s.sendall(str(len(hdr)).encode() + b':' + hdr + b',' + body)
+        with s.makefile('rb') as f:
+            data = f.read(65536)
+    return xmlrpc.client.loads(data[data.index(b'<?xml'):])[0][0]
+
+def validate(address, version):
+    for key in ('system.client_version', 'system.library_version'):
+        actual = str(rpc(address, key))
+        require(actual == version, f'{key}: expected {version}, got {actual}')
+
+def smoke(exe, version):
+    with tempfile.TemporaryDirectory() as d:
+        sock = d + '/rpc.sock'
+        config = Path(d) / 'test.rc'
+        config.write_text('network.bind_address.ipv4.set = 127.0.0.1\n'
+                          'network.bind_address.ipv6.set = ::1\n'
+                          'network.port_range.set = 46000-46100\n'
+                          'network.port_random.set = yes\n'
+                           'throttle.global_up.max_rate.set_kb = 3000\n'
+                          'network.local_address.ipv4.set = 127.0.0.1\n'
+                          'network.local_address.ipv6.set = ::1\n'
+                          'network.scgi.open_local = ' + sock + '\n')
+        proc = sp.Popen([str(exe), '-D', '-n', '-o', 'import=' + str(config),
+                         '-o', 'system.daemon.set=true'], cwd=d,
+                        env=dict(os.environ, HOME=d, TERM='xterm'), stdin=sp.DEVNULL)
+        try:
+            for _ in range(80):
+                require(proc.poll() is None, 'Test daemon exited')
+                if os.path.exists(sock):
+                    validate(sock, version)
+                    print('Private XML-RPC test passed:', version, flush=True)
+                    return
+                time.sleep(0.2)
+            raise RuntimeError('Test daemon did not create its private RPC socket')
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(8)
+                except sp.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+def version_key(value):
+    require(re.fullmatch(VERSION, value), 'Bad version: ' + value)
+    return tuple(map(int, value.split('.')))
+
+def download(url, target, size):
+    sp.run(['curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+            '--max-time', '120', '--retry', '2', '--max-filesize', str(size),
+            '--output', str(target), url], check=True)
+
+def latest(folder):
+    path = folder / 'release.json'
+    download('https://api.github.com/repos/' + REPO + '/releases/latest', path, 2000000)
+    info = json.loads(path.read_bytes())
+    v = info['tag_name'].removeprefix('v')
+    version_key(v)
+    require(not info['draft'] and not info['prerelease'] and info['tag_name'] == 'v' + v,
+            'Expected a tagged stable release')
+    return v, info['assets']
+
+def sources(dest, ver, assets):
+    for project in ('libtorrent', 'rtorrent'):
+        name = project + '-' + ver + '.tar.gz'
+        asset, = [a for a in assets if a['name'] == name]
+        url = f'https://github.com/{REPO}/releases/download/v{ver}/{name}'
+        require(asset['browser_download_url'] == url, 'Unexpected download URL')
+        path = dest / name
+        download(url, path, 32000000)
+        digest = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+        require(digest == asset.get('digest'), 'Missing or invalid SHA-256 for ' + name)
+        path.chmod(0o644)
+        print('Verified', name, digest, flush=True)
+
+def build(v):
+    require(os.geteuid() != 0, 'Refusing to compile as root')
+    version_key(v)
+    folder = Path.cwd()
+    prefix = folder / 'prefix'
+    env = dict(os.environ, HOME=str(folder), CXXFLAGS='-O2 -g0', CFLAGS='-O2 -g0')
+    for project in ('libtorrent', 'rtorrent'):
+        src = folder / (project + '-' + v)
+        with tarfile.open(folder.parent / (src.name + '.tar.gz')) as tf:
+            tf.extractall(folder, filter='data')
+        options = ['./configure', '--prefix=' + str(prefix), '--disable-debug']
+        if project == 'libtorrent':
+            options.append('--disable-static')
+            env['LIBS'] = '-lcurl'
+        else:
+            env.pop('LIBS', None)
+            options.append('--with-xmlrpc-c')
+            env['DEPENDENCIES_CFLAGS'] = '-I' + str(prefix / 'include')
+            env['DEPENDENCIES_LIBS'] = '-L' + str(prefix / 'lib') + ' -ltorrent'
+        for command in (options, ['make', '-s', '-j6'], ['make', '-s', 'install']):
+            print(project, *command, flush=True)
+            with (folder / 'build.log').open('wb') as log:
+                result = sp.run(command, env=env, cwd=src, stdout=log, stderr=sp.STDOUT)
+            if result.returncode:
+                print((folder / 'build.log').read_text(errors='replace')[-3000:], flush=True)
+                result.check_returncode()
+    target = folder / 'rtorrent'
+    shutil.copy2(prefix / 'bin/rtorrent', target)
+    sp.run(['patchelf', '--set-rpath', '$ORIGIN', target], check=True)
+    lib, = [s for s in out('patchelf', '--print-needed', target).splitlines() if re.fullmatch(LIB, s)]
+    shutil.copy2(prefix / 'lib' / lib, folder / lib)
+    smoke(target, v)
+
+def stage(folder, ver):
+    final = BASE / ver
+    if final.is_dir():
+        require((final / 'verified').read_text().strip() == ver, 'Incomplete staged release')
+        return
+    account = pwd.getpwnam(BUILD_USER)
+    work = folder / 'work'
+    work.mkdir(mode=0o700)
+    os.chown(work, account.pw_uid, account.pw_gid)
+    folder.chmod(0o711)
+    sp.run(['systemd-run', '--quiet', '--wait', '--pipe', '--collect',
+            '--unit=rtorrent-compile', '--uid=' + BUILD_USER, '--working-directory=' + str(work),
+            '-p', 'PrivateNetwork=yes', '-p', 'PrivateTmp=yes', '-p', 'PrivateDevices=yes',
+            '-p', 'ProtectHome=yes', '-p', 'ProtectSystem=strict', '-p', 'NoNewPrivileges=yes',
+            '-p', 'ReadWritePaths=' + str(work), '-p', 'RuntimeMaxSec=45min',
+            '-p', 'Nice=12', '-p', 'MemoryMax=12G', '-p', 'TasksMax=256',
+            SELF, 'build', ver], check=True)
+    # The transient unit has exited. Only import two ordinary files, never a build script.
+    folder.chmod(0o700)
+    lib, = [p.name for p in work.iterdir() if re.fullmatch(LIB, p.name)]
+    release = folder / 'release'
+    release.mkdir(mode=0o755)
+    for name in ('rtorrent', lib):
+        path = work / name
+        st = path.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == account.pw_uid
+                and 10000 < st.st_size < 150000000, 'Unsafe build output')
+        shutil.copyfile(path, release / name)
+        (release / name).chmod(0o755)
+    (release / 'verified').write_text(ver + '\n')
+    release.rename(final)
+
+DROP = Path('/etc/systemd/system/rtorrent.service.d/90-auto-update.conf')
+LIVE = ('127.0.0.1', 5000)
+
+def write(path, value):
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tmp = path.with_name('.' + path.name + '.tmp')
+    tmp.write_text(value)
+    tmp.replace(path)
+
+def dropin(ver):
+    version_key(ver)
+    return (f'# rtorrent-update {ver}\n[Service]\nExecStart=\n'
+            f'ExecStart={BASE}/{ver}/rtorrent -D -n -o import={CONFIG} '
+            '-o system.daemon.set=true\n')
+
+def current():
+    if not DROP.exists():
+        return 'debian'
+    text = DROP.read_text()
+    ver = text.splitlines()[0].split()[-1]
+    require(text == dropin(ver), 'Unexpected drop-in content, refusing to overwrite')
+    return ver
+
+def expected(ver):
+    if ver == 'debian':
+        ver = out('dpkg-query', '-W', '-f=${Version}', 'rtorrent').split('-')[0].split(':')[-1]
+    version_key(ver)
+    return ver
+
+def select(ver):
+    if ver == 'debian':
+        DROP.unlink(missing_ok=True)
+    else:
+        version_key(ver)
+        require((BASE / ver / 'rtorrent').is_file(), 'Missing release: ' + ver)
+        write(DROP, dropin(ver))
+    sp.run(['systemctl', 'daemon-reload'], check=True)
+
+def active(name):
+    return sp.run(['systemctl', 'is-active', '--quiet', name]).returncode == 0
+
+def vpn():
+    require(active('wg-quick@wg0.service'), 'WireGuard is not active')
+    info = json.loads(out('ip', '-j', 'address', 'show', 'dev', 'wg0'))[0]
+    result = {ipaddress.ip_address(r['local']) for r in info['addr_info']}
+    require({a.version for a in result} == {4, 6}, 'Expected IPv4 and IPv6 on wg0')
+    return result
+
+def check_live(ver):
+    addr = vpn()
+    require(active('rtorrent.service'), 'rTorrent is not active')
+    validate(LIVE, expected(ver))
+    binds = {ipaddress.ip_address(rpc(LIVE, 'network.bind_address.ipv' + k).split('%')[0])
+             for k in ('4', '6')}
+    require(binds <= addr and len(binds) == 2, 'Unexpected VPN bindings')
+    listeners = out('ss', '-Hlnte', 'sport = :' + str(PORT))
+    actual = {ipaddress.ip_address(line.split()[3].rsplit(':', 1)[0].strip('[]').split('%')[0])
+              for line in listeners.splitlines() if 'rtorrent.service' in line}
+    require(actual == binds, f'Expected rtorrent.service TCP listeners on port {PORT} on both wg0 addresses')
+
+def preflight():
+    """Inspect the existing host without installing, starting or updating anything."""
+    require(DEBIAN_BIN.is_file() and os.access(DEBIAN_BIN, os.X_OK),
+            f'Install the Debian rtorrent package first ({DEBIAN_BIN} missing)')
+    require(SERVICE.is_file(), f'Missing custom systemd unit {SERVICE}')
+    for command in ('systemctl', 'ip', 'ss'):
+        require(shutil.which(command), f'Missing command: {command}')
+    require(out('systemctl', 'show', 'rtorrent.service', '-p', 'User', '--value') == 'rtorrent',
+            'rtorrent.service must run as User=rtorrent')
+    selected = current()
+    binary = DEBIAN_BIN if selected == 'debian' else BASE / selected / 'rtorrent'
+    start = out('systemctl', 'show', 'rtorrent.service', '-p', 'ExecStart', '--value').split()
+    require(f'path={binary}' in start and f'import={CONFIG}' in start and 'system.daemon.set=true' in start,
+            f'Expected rtorrent.service to run {binary} in daemon mode with {CONFIG}')
+    try:
+        check_live(selected)
+    except (OSError, ValueError, xmlrpc.client.Error) as error:
+        raise RuntimeError(f'Check wg0 and rTorrent SCGI at {LIVE[0]}:{LIVE[1]}: {error}') from error
+    print(f'Host checks passed for {selected}: rtorrent.service, SCGI {LIVE[0]}:{LIVE[1]}, '
+          f'IPv4 and IPv6 on wg0, TCP port {PORT}')
+
+def restart(ver):
+    sp.run(['systemctl', 'reset-failed', 'rtorrent.service'], check=False)
+    sp.run(['systemctl', 'restart', 'rtorrent.service'], check=True)
+    until = time.monotonic() + 75
+    reason = 'not ready'
+    while time.monotonic() < until:
+        try:
+            check_live(ver)
+            time.sleep(3)
+            check_live(ver)
+            print('Live XML-RPC and WireGuard checks passed:', ver, flush=True)
+            return
+        except Exception as e:
+            reason = str(e)
+            time.sleep(2)
+    raise RuntimeError('Live checks failed: ' + reason)
+
+def activate(target):
+    previous = current()
+    require(active('rtorrent.service'), 'Not starting a stopped service')
+    vpn()
+    pending = STATE / 'pending'
+    write(pending, previous)
+    try:
+        select(target)
+        restart(target)
+    except BaseException:
+        print('Activation failed. Restoring', previous, flush=True)
+        select(previous)
+        restart(previous)
+        pending.unlink()
+        raise
+    write(STATE / 'previous', previous)
+    pending.unlink()
+
+def main(mode):
+    if mode == 'preflight':
+        preflight()
+        return
+    if mode == 'check':
+        with tempfile.TemporaryDirectory() as d:
+            print('Selected:', current(), 'Latest stable:', latest(Path(d))[0])
+        return
+    require(os.geteuid() == 0, 'Run through systemd or sudo')
+    os.umask(0o022)
+    BASE.mkdir(mode=0o755, exist_ok=True)
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    lock = (STATE / 'lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    pending = STATE / 'pending'
+    paused = STATE / 'paused'
+    if pending.exists():
+        print('Recovering interrupted activation', flush=True)
+        select(pending.read_text())
+        if active('rtorrent.service'):
+            restart(current())
+        pending.unlink()
+        raise RuntimeError('Restored previous selection. Review journal before retrying.')
+    if mode in ('rollback', 'debian'):
+        target = 'debian' if mode == 'debian' else (STATE / 'previous').read_text().strip()
+        write(paused, 'Paused by manual rollback\n')
+        if current() != target:
+            if active('rtorrent.service'):
+                activate(target)
+            else:
+                select(target)
+        print('Selected', target, 'and paused updates. Use resume to re-enable.')
+        return
+    if mode == 'resume':
+        paused.unlink(missing_ok=True)
+        (STATE / 'last-success').unlink(missing_ok=True)
+        print('Updates resumed for the next timer run.')
+        return
+    if paused.exists():
+        print('Paused after manual rollback.')
+        return
+    stamp = STATE / 'last-success'
+    today = dt.date.today()
+    if mode == 'scheduled' and stamp.exists():
+        due = dt.date.fromisoformat(stamp.read_text().strip()) + dt.timedelta(days=3)
+        if today < due:
+            print('Next update check:', due)
+            return
+    before = current()
+    with tempfile.TemporaryDirectory(dir=BASE, prefix='.build-') as d:
+        folder = Path(d)
+        ver, assets = latest(folder)
+        print('Current:', expected(before), 'Upstream:', ver, flush=True)
+        if version_key(ver) > version_key(expected(before)):
+            if not (BASE / ver).exists():
+                sources(folder, ver, assets)
+            stage(folder, ver)
+            if mode == 'stage':
+                print('Staged only:', ver)
+                return
+            require(current() == before, 'Selected version changed during build')
+            activate(ver)
+        elif mode == 'stage':
+            return
+    write(stamp, dt.date.today().isoformat() + '\n')
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == 'build':
+            build(sys.argv[2])
+        else:
+            require(len(sys.argv) == 2 and sys.argv[1] in
+                    ('scheduled', 'check', 'preflight', 'stage', 'update', 'debian', 'rollback', 'resume'),
+                    'Usage: rtorrent-update preflight|check|stage|update|scheduled|rollback|debian|resume')
+            main(sys.argv[1])
+    except Exception as error:
+        sys.exit('rtorrent-update: ' + str(error))

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the rTorrent three-day update schedule at 05:15 local time
+
+[Timer]
+OnCalendar=*-*-* 05:15:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

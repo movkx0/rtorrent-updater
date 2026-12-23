@@ -1,0 +1,15 @@
+[Unit]
+Description=Check for stable rTorrent and libtorrent releases and update the pair
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/rtorrent-update scheduled
+TimeoutStartSec=65min
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/rtorrent-auto /var/lib/rtorrent-update /etc/systemd/system/rtorrent.service.d
+NoNewPrivileges=yes
+UMask=0022
