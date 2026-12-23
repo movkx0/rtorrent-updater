@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from typing import NamedTuple
 import xmlrpc.client
 
 BASE = Path('/opt/rtorrent-auto')
@@ -25,7 +26,6 @@ SELF = '/usr/local/libexec/rtorrent-update'
 REPO = 'rakshasa/rtorrent'
 DEBIAN_BIN = Path('/usr/bin/rtorrent')
 SERVICE = Path('/etc/systemd/system/rtorrent.service')
-CONFIG = '/home/rtorrent/.rtorrent.rc'
 PORT = 16153
 BUILD_USER = 'rtorrent-build'
 VERSION = r'[0-9]+\.[0-9]+\.[0-9]+'
@@ -193,19 +193,68 @@ def write(path, value):
     tmp.write_text(value)
     tmp.replace(path)
 
-def dropin(ver):
-    version_key(ver)
-    return (f'# rtorrent-update {ver}\n[Service]\nExecStart=\n'
-            f'ExecStart={BASE}/{ver}/rtorrent -D -n -o import={CONFIG} '
-            '-o system.daemon.set=true\n')
+def service_user():
+    return out('systemctl', 'show', 'rtorrent.service', '-p', 'User', '--value')
+
+def verify_daemon_user(user):
+    uid = out('systemctl', 'show', 'rtorrent.service', '-p', 'UID', '--value')
+    require(uid == str(pwd.getpwnam(user).pw_uid), f'Running rTorrent daemon must use account {user}')
+
+def daemon_config(user):
+    # Both values become literal systemd directives. Reject expansions and separators.
+    require(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', user), 'Invalid rTorrent account name')
+    try:
+        account = pwd.getpwnam(user)
+    except KeyError:
+        raise RuntimeError(f'No such account: {user}') from None
+    require(account.pw_uid != 0, 'The rTorrent daemon must run as a non-root account')
+    require(user != BUILD_USER, 'The build account must remain separate from the daemon')
+    home = Path(account.pw_dir)
+    require(re.fullmatch(r'/[A-Za-z0-9_./-]+', str(home)) and '..' not in home.parts,
+            f'Unsupported home directory for {user}')
+    return home / '.rtorrent.rc'
+
+def check_user(user):
+    config = str(daemon_config(user))
+    result = sp.run(['/usr/sbin/runuser', '-u', user, '--', '/usr/bin/test',
+                     '-f', config, '-a', '-r', config])
+    require(result.returncode == 0, f'{user} needs a readable configuration at {config}')
+    print(f'rTorrent daemon account: {user} ({config})', flush=True)
+
+class Selection(NamedTuple):
+    version: str
+    user: str
+    override_user: bool = False
+
+    def dropin(self):
+        if self.version == 'debian':
+            if not self.override_user:
+                return ''
+            command = str(DEBIAN_BIN)
+        else:
+            version_key(self.version)
+            command = f'{BASE}/{self.version}/rtorrent -D'
+        # Reset an explicit Group= on account switches to use the new primary group.
+        identity = f'User={self.user}\nGroup=\n' if self.override_user else ''
+        return (f'# rtorrent-update {self.version}\n[Service]\n{identity}ExecStart=\n'
+                f'ExecStart={command} -n -o import={daemon_config(self.user)} '
+                '-o system.daemon.set=true\n')
+
+def selection():
+    if not DROP.exists():
+        return Selection('debian', service_user())
+    text = DROP.read_text()
+    # Earlier versions only overrode ExecStart and inherited the service account.
+    match = re.match(r'# rtorrent-update (\S+)\n\[Service\]\n(?:User=(\S+)\n)?', text)
+    error = 'Unexpected drop-in content, refusing to overwrite'
+    require(match, error)
+    ver, user = match.groups()
+    selected = Selection(ver, user or service_user(), user is not None)
+    require(text == selected.dropin(), error)
+    return selected
 
 def current():
-    if not DROP.exists():
-        return 'debian'
-    text = DROP.read_text()
-    ver = text.splitlines()[0].split()[-1]
-    require(text == dropin(ver), 'Unexpected drop-in content, refusing to overwrite')
-    return ver
+    return selection().version if DROP.exists() else 'debian'
 
 def expected(ver):
     if ver == 'debian':
@@ -213,14 +262,16 @@ def expected(ver):
     version_key(ver)
     return ver
 
-def select(ver):
-    if ver == 'debian':
-        DROP.unlink(missing_ok=True)
+def select(selected):
+    content = selected.dropin()
+    if selected.version != 'debian':
+        require((BASE / selected.version / 'rtorrent').is_file(), 'Missing release: ' + selected.version)
+    if content:
+        write(DROP, content)
     else:
-        version_key(ver)
-        require((BASE / ver / 'rtorrent').is_file(), 'Missing release: ' + ver)
-        write(DROP, dropin(ver))
+        DROP.unlink(missing_ok=True)
     sp.run(['systemctl', 'daemon-reload'], check=True)
+    require(service_user() == selected.user, 'Unexpected systemd User= after daemon-reload')
 
 def active(name):
     return sp.run(['systemctl', 'is-active', '--quiet', name]).returncode == 0
@@ -251,18 +302,19 @@ def preflight():
     require(SERVICE.is_file(), f'Missing custom systemd unit {SERVICE}')
     for command in ('systemctl', 'ip', 'ss'):
         require(shutil.which(command), f'Missing command: {command}')
-    require(out('systemctl', 'show', 'rtorrent.service', '-p', 'User', '--value') == 'rtorrent',
-            'rtorrent.service must run as User=rtorrent')
-    selected = current()
-    binary = DEBIAN_BIN if selected == 'debian' else BASE / selected / 'rtorrent'
+    selected = selection()
+    require(service_user() == selected.user, f'Expected rtorrent.service User={selected.user}')
+    config = daemon_config(selected.user)
+    binary = DEBIAN_BIN if selected.version == 'debian' else BASE / selected.version / 'rtorrent'
     start = out('systemctl', 'show', 'rtorrent.service', '-p', 'ExecStart', '--value').split()
-    require(f'path={binary}' in start and f'import={CONFIG}' in start and 'system.daemon.set=true' in start,
-            f'Expected rtorrent.service to run {binary} in daemon mode with {CONFIG}')
+    require(f'path={binary}' in start and f'import={config}' in start and 'system.daemon.set=true' in start,
+            f'Expected rtorrent.service to run {binary} in daemon mode with {config}')
     try:
-        check_live(selected)
+        check_live(selected.version)
+        verify_daemon_user(selected.user)
     except (OSError, ValueError, xmlrpc.client.Error) as error:
         raise RuntimeError(f'Check wg0 and rTorrent SCGI at {LIVE[0]}:{LIVE[1]}: {error}') from error
-    print(f'Host checks passed for {selected}: rtorrent.service, SCGI {LIVE[0]}:{LIVE[1]}, '
+    print(f'Host checks passed for {selected.version}: rtorrent.service as {selected.user}, SCGI {LIVE[0]}:{LIVE[1]}, '
           f'IPv4 and IPv6 on wg0, TCP port {PORT}')
 
 def restart(ver):
@@ -283,24 +335,26 @@ def restart(ver):
     raise RuntimeError('Live checks failed: ' + reason)
 
 def activate(target):
-    previous = current()
+    previous = selection()
     require(active('rtorrent.service'), 'Not starting a stopped service')
     vpn()
     pending = STATE / 'pending'
-    write(pending, previous)
+    write(pending, json.dumps(previous))
     try:
         select(target)
-        restart(target)
+        restart(target.version)
+        verify_daemon_user(target.user)
     except BaseException:
-        print('Activation failed. Restoring', previous, flush=True)
+        print('Activation failed. Restoring', previous.version, 'as', previous.user, flush=True)
         select(previous)
-        restart(previous)
+        restart(previous.version)
         pending.unlink()
         raise
-    write(STATE / 'previous', previous)
+    if previous.version != target.version:
+        write(STATE / 'previous', previous.version)
     pending.unlink()
 
-def main(mode):
+def main(mode, user=None):
     if mode == 'preflight':
         preflight()
         return
@@ -309,28 +363,47 @@ def main(mode):
             print('Selected:', current(), 'Latest stable:', latest(Path(d))[0])
         return
     require(os.geteuid() == 0, 'Run through systemd or sudo')
+    if mode in ('check-user', 'set-user'):
+        check_user(user)
+        if mode == 'check-user':
+            return
     os.umask(0o022)
     BASE.mkdir(mode=0o755, exist_ok=True)
     STATE.mkdir(mode=0o700, exist_ok=True)
-    lock = (STATE / 'lock').open('a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (STATE / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_locked(mode, user)
+
+def run_locked(mode, user):
     pending = STATE / 'pending'
     paused = STATE / 'paused'
     if pending.exists():
         print('Recovering interrupted activation', flush=True)
-        select(pending.read_text())
+        saved = pending.read_text().strip()
+        # Older updater runs recorded just the previous version.
+        previous = (Selection(*json.loads(saved)) if saved.startswith('[')
+                    else Selection(saved, service_user()))
+        select(previous)
         if active('rtorrent.service'):
-            restart(current())
+            restart(previous.version)
         pending.unlink()
         raise RuntimeError('Restored previous selection. Review journal before retrying.')
+    if mode == 'set-user':
+        selected = selection()
+        if user != selected.user:
+            preflight()
+            activate(selected._replace(user=user, override_user=True))
+        return
     if mode in ('rollback', 'debian'):
         target = 'debian' if mode == 'debian' else (STATE / 'previous').read_text().strip()
         write(paused, 'Paused by manual rollback\n')
-        if current() != target:
+        selected = selection()
+        if selected.version != target:
+            target_selection = selected._replace(version=target)
             if active('rtorrent.service'):
-                activate(target)
+                activate(target_selection)
             else:
-                select(target)
+                select(target_selection)
         print('Selected', target, 'and paused updates. Use resume to re-enable.')
         return
     if mode == 'resume':
@@ -348,20 +421,21 @@ def main(mode):
         if today < due:
             print('Next update check:', due)
             return
-    before = current()
+    before = selection()
     with tempfile.TemporaryDirectory(dir=BASE, prefix='.build-') as d:
         folder = Path(d)
         ver, assets = latest(folder)
-        print('Current:', expected(before), 'Upstream:', ver, flush=True)
-        if version_key(ver) > version_key(expected(before)):
+        version = expected(before.version)
+        print('Current:', version, 'Upstream:', ver, flush=True)
+        if version_key(ver) > version_key(version):
             if not (BASE / ver).exists():
                 sources(folder, ver, assets)
             stage(folder, ver)
             if mode == 'stage':
                 print('Staged only:', ver)
                 return
-            require(current() == before, 'Selected version changed during build')
-            activate(ver)
+            require(selection() == before, 'Selected version or account changed during build')
+            activate(before._replace(version=ver))
         elif mode == 'stage':
             return
     write(stamp, dt.date.today().isoformat() + '\n')
@@ -370,10 +444,13 @@ if __name__ == '__main__':
     try:
         if len(sys.argv) == 3 and sys.argv[1] == 'build':
             build(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] in ('check-user', 'set-user'):
+            main(sys.argv[1], sys.argv[2])
         else:
             require(len(sys.argv) == 2 and sys.argv[1] in
                     ('scheduled', 'check', 'preflight', 'stage', 'update', 'debian', 'rollback', 'resume'),
-                    'Usage: rtorrent-update preflight|check|stage|update|scheduled|rollback|debian|resume')
+                    'Usage: rtorrent-update preflight|check|stage|update|scheduled|rollback|debian|resume '
+                    'or rtorrent-update check-user|set-user ACCOUNT')
             main(sys.argv[1])
     except Exception as error:
         sys.exit('rtorrent-update: ' + str(error))

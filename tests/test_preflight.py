@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -22,7 +23,8 @@ class PreflightTests(unittest.TestCase):
         self.host.update(DEBIAN_BIN=binary, SERVICE=unit, DROP=self.root / 'override.conf',
                          BASE=self.root / 'releases', STATE=self.root / 'state',
                          active=Mock(return_value=True), out=self.output,
-                         rpc=self.rpc, shutil=Mock(), sp=Mock())
+                         rpc=self.rpc, shutil=Mock(), sp=Mock(),
+                         pwd=Mock(getpwnam=self.lookup))
         self.user = 'rtorrent'
         self.start = (f'{{ path={binary} ; argv[]={binary} -n -o import=/home/rtorrent/.rtorrent.rc '
                       '-o system.daemon.set=true ; ignore_errors=no }')
@@ -31,9 +33,20 @@ class PreflightTests(unittest.TestCase):
                           'LISTEN 0 10 [2001:db8::1]:16153 *:* cgroup:/system.slice/rtorrent.service')
         self.version = '0.16.17'
 
+    def lookup(self, user):
+        if user == 'rtorrent':
+            return SimpleNamespace(pw_uid=1001, pw_dir='/home/rtorrent')
+        if user == 'seedbox':
+            return SimpleNamespace(pw_uid=1002, pw_dir='/srv/downloads')
+        if user == 'root':
+            return SimpleNamespace(pw_uid=0, pw_dir='/root')
+        raise KeyError(user)
+
     def output(self, command, *args):
         if command == 'systemctl':
             self.assertEqual(args[:3], ('show', 'rtorrent.service', '-p'))
+            if args[-2] == 'UID':
+                return str(self.lookup(self.user).pw_uid)
             return {'User': self.user, 'ExecStart': self.start}[args[-2]]
         if command == 'dpkg-query':
             return '1:0.16.17-1+b1'
@@ -64,7 +77,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_updater_service(self):
         self.version = '0.16.31'
-        self.host['DROP'].write_text(self.host['dropin'](self.version))
+        self.host['DROP'].write_text(self.host['Selection'](self.version, self.user).dropin())
         self.start = self.start.replace(str(self.host['DEBIAN_BIN']),
                                         str(self.host['BASE'] / self.version / 'rtorrent'))
         self.check()
@@ -76,7 +89,17 @@ class PreflightTests(unittest.TestCase):
 
     def test_wrong_user(self):
         self.user = 'root'
-        with self.assertRaisesRegex(RuntimeError, 'User=rtorrent'):
+        with self.assertRaisesRegex(RuntimeError, 'non-root'):
+            self.main('preflight')
+
+    def test_existing_custom_account_with_nonstandard_home(self):
+        self.user = 'seedbox'
+        self.start = self.start.replace('/home/rtorrent/', '/srv/downloads/')
+        self.check()
+
+    def test_unknown_account(self):
+        self.user = 'missing'
+        with self.assertRaisesRegex(RuntimeError, 'No such account'):
             self.main('preflight')
 
     def test_wrong_config(self):

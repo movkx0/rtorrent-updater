@@ -3,19 +3,44 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 if ((EUID == 0)); then echo "Run as your normal account, without sudo." >&2; exit 1; fi
-if (( $# > 1 )) || [[ $# == 1 && $1 != --check ]]; then
-    echo "Usage: bash install.sh [--check]" >&2
+usage() {
+    echo "Usage: bash install.sh [--check] [--user ACCOUNT]" >&2
     exit 2
-fi
+}
+check_only=false
+daemon_user=
+while (( $# )); do
+    case $1 in
+        --check) check_only=true ;;
+        --user)
+            [[ -n ${2-} && -z $daemon_user ]] || usage
+            daemon_user=$2
+            shift ;;
+        *) usage ;;
+    esac
+    shift
+done
 
 # Check both existing applications before installing anything. Pass the local
 # script on stdin so www-data doesn't need access to the login user's home.
 ./rtorrent-update preflight
+if [[ -z $daemon_user ]]; then
+    current_user=$(systemctl show rtorrent.service -p User --value)
+    if ! $check_only; then
+        printf 'Which account should run the rTorrent daemon? [%s] ' "$current_user" >&2
+        if ! IFS= read -r daemon_user; then
+            echo "No answer received. Use --user ACCOUNT for unattended selection." >&2
+            exit 1
+        fi
+    fi
+    daemon_user=${daemon_user:-$current_user}
+fi
 sudo -v
+sudo /usr/bin/python3 -I "$PWD/rtorrent-update" check-user "$daemon_user"
 sudo -u www-data env GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
     /usr/bin/python3 -I - --preflight < rutorrent-update
 sudo /usr/bin/python3 -I "$PWD/rtorrent-wg" plan
-if [[ ${1-} == --check ]]; then
+if $check_only; then
     echo "Local checks finished. No updates or firewall changes applied."
     exit 0
 fi
@@ -58,6 +83,7 @@ sudo systemctl daemon-reload
 sudo systemd-analyze verify /etc/systemd/system/rtorrent-wg.service \
     /etc/systemd/system/{rtorrent,rutorrent}-update.{service,timer}
 sudo systemctl enable --now rtorrent-wg.service
+sudo /usr/local/libexec/rtorrent-update set-user "$daemon_user"
 sudo systemctl start rtorrent-update.service
 sudo systemctl start rutorrent-update.service
 sudo systemctl enable --now rtorrent-update.timer rutorrent-update.timer

@@ -13,8 +13,10 @@ Check that the host has all of the following.
 * Debian's rtorrent package at /usr/bin/rtorrent, systemd, sudo, python3,
   git, iproute2, curl and ca-certificates. The build also needs space in /opt
   and permission to execute programs there.
-* An active /etc/systemd/system/rtorrent.service running as User=rtorrent.
-  Its original start command should look like this (one line).
+* An active /etc/systemd/system/rtorrent.service running under a non-root
+  account. Its start command must import .rtorrent.rc from that account's
+  home directory. For example, for the account rtorrent with home
+  /home/rtorrent the original command looks like this (one line).
 
     ExecStart=/usr/bin/rtorrent -n -o import=/home/rtorrent/.rtorrent.rc -o system.daemon.set=true
 
@@ -34,8 +36,9 @@ From the project directory, run these commands as your regular login user.
     bash install.sh --check
     ./rtorrent-update check
 
-The installer check uses sudo to inspect the checkout as www-data and
-read the local WireGuard and firewall configuration. It checks live rTorrent
+The installer check uses sudo to check the current daemon account's access
+to .rtorrent.rc, inspect the checkout as www-data and read the local
+WireGuard and firewall configuration. It checks live rTorrent
 versions, VPN addresses and TCP listeners and prints any planned UFW additions.
 It does not fetch updates or change the host. The second command queries
 GitHub for the latest stable rTorrent release. Resolve errors before installing.
@@ -47,6 +50,26 @@ Back up your configuration and session data first. From your regular account
 run the following command, which can restart rTorrent during installation.
 
     bash install.sh
+
+The installer asks which account should run the rTorrent daemon. Press
+Enter to keep the current service account, or type an existing non-root
+username. For example, to check and then select the account seedbox
+without the account prompt, run
+
+    bash install.sh --check --user seedbox
+    bash install.sh --user seedbox
+
+Prepare the new account's .rtorrent.rc in its home directory first. Make
+sure the account can access the configured session and download directories
+and uses the same VPN bindings, peer port and SCGI settings. The installer
+checks readability as that account. It leaves files and ownership in place.
+It does not create a daemon account or move data. The build account stays
+rtorrent-build and the ruTorrent updater still runs as www-data.
+
+Changing accounts restarts the daemon under the new account and its primary
+group. If the restart, identity check or live checks fail, the updater tries
+to restore the previous account and binary. Keeping the current account
+causes no extra restart.
 
 Review the APT transaction. The installer adds build dependencies, installs
 php-cli if /usr/bin/php is missing, creates a non-login rtorrent-build user
@@ -140,14 +163,15 @@ It starts a disposable loopback-only daemon with a private RPC socket.
 Only the program and the matching libtorrent.so.N go into the version
 directory in /opt/rtorrent-auto. Older releases remain available for recovery.
 
-The updater selects a new binary using only this file
+The updater records binary and account overrides in this systemd drop-in
 
     /etc/systemd/system/rtorrent.service.d/90-auto-update.conf
 
-The original service, /usr/bin/rtorrent, .rtorrent.rc and the configured
-session directory are retained. The new binary uses -D for legacy port
+The original service and /usr/bin/rtorrent are retained. The selected
+account persists across upgrades, rollbacks and switches to the Debian
+binary. The new binary uses -D for legacy port
 directives, -n to avoid duplicate imports and the existing daemon options.
-The service still runs as rtorrent. One restart on activation briefly interrupts
+One restart on activation briefly interrupts
 transfers. Normal systemd stop timeouts apply if the old daemon hangs.
 
 After a restart, the updater checks the client and library versions, VPN
@@ -199,7 +223,8 @@ managed drop-in exists, move only that file outside the drop-in directory.
     sudo systemctl restart rtorrent
     systemctl status rtorrent --no-pager
 
-This returns control to the original service. Avoid deleting session files.
+This restores the original service's account, configuration path and binary.
+Avoid deleting session files.
 
 Offline tests
 -------------
