@@ -1,0 +1,11 @@
+[Unit]
+Description=Check ruTorrent update schedule at 04:30 local time
+
+[Timer]
+# The updater stores its last successful date across reboots.
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

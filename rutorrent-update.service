@@ -1,0 +1,27 @@
+[Unit]
+Description=Update the ruTorrent WebUI from Git every third day
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=www-data
+Group=www-data
+StateDirectory=rutorrent-update
+StateDirectoryMode=0700
+WorkingDirectory=/var/www/rutorrent
+Environment=HOME=/var/lib/rutorrent-update
+Environment=GIT_CONFIG_GLOBAL=/dev/null
+ExecStart=/usr/local/libexec/rutorrent-update
+TimeoutStartSec=10min
+ProtectSystem=strict
+ReadWritePaths=/var/www/rutorrent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=

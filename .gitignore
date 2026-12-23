@@ -3,3 +3,8 @@ __pycache__/
 /*.bundle
 /.rtorrent.rc
 *.torrent
+wg0.conf
+*.htpasswd
+*.key
+*.pem
+rutorrent-preupdate.*/

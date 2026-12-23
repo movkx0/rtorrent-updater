@@ -1,0 +1,7 @@
+# For local access or SSH port forwarding. Keep both listeners on loopback.
+server {
+    listen 127.0.0.1:8080;
+    listen [::1]:8080;
+    server_name localhost;
+    include /etc/nginx/snippets/rutorrent-web.conf;
+}

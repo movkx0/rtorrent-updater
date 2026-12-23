@@ -1,0 +1,100 @@
+#!/usr/bin/python3 -I
+"""Fast-forward a ruTorrent checkout without discarding local settings."""
+import datetime
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path("/var/www/rutorrent")
+STATE = Path("/var/lib/rutorrent-update")
+URL = "https://github.com/Novik/ruTorrent.git"
+BRANCH = "master"
+
+
+def git(*args, capture=True):
+    return subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null",
+         "-c", "core.fileMode=false", "-c", "core.fsmonitor=false",
+         "-c", "core.pager=cat", "-c", "fetch.recurseSubmodules=false",
+         *args], check=True, stdout=subprocess.PIPE if capture else None
+    ).stdout
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Run as www-data, never as root.")
+    if sys.argv[1:] not in ([], ["--check"], ["--preflight"]):
+        sys.exit("Usage: rutorrent-update [--preflight|--check]")
+    check = bool(sys.argv[1:])
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    os.umask(0o022)
+    os.chdir(ROOT)
+    if not (ROOT / ".git").is_dir():
+        sys.exit("Expected a Git checkout in " + str(ROOT))
+    if not all(os.access(path, os.W_OK) for path in (ROOT, ROOT / ".git")):
+        sys.exit("The ruTorrent checkout and its .git directory must be writable by www-data.")
+    stamp = STATE / "last-success"
+    today = datetime.date.today()
+    if not check:
+        lock = (STATE / "lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if stamp.exists():
+            last = datetime.date.fromisoformat(stamp.read_text().strip())
+            if (today - last).days < 3:
+                print("Next check due", last + datetime.timedelta(days=3))
+                return
+
+    if git("branch", "--show-current").decode().strip() != BRANCH:
+        sys.exit("Expected branch " + BRANCH + ". No update applied.")
+    if git("remote", "get-url", "origin").decode().strip().rstrip("/").removesuffix(".git") != URL.removesuffix(".git"):
+        sys.exit("Unexpected origin. Check git remote -v.")
+    if git("diff", "--cached", "--name-only", "-z", "HEAD"):
+        sys.exit("Staged edits detected. Review them before updating.")
+    old = git("rev-parse", "HEAD").decode().strip()
+    if sys.argv[1:] == ["--preflight"]:
+        print("ruTorrent checkout ready:", BRANCH, old[:12])
+        return
+    git("fetch", "--no-tags", "--no-recurse-submodules", URL,
+        "refs/heads/" + BRANCH, capture=False)
+    new = git("rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
+    if old == new:
+        print("Already current:", old[:12])
+    else:
+        git("merge-base", "--is-ancestor", old, new)
+        changed = set(git("diff", "--no-renames", "--name-only", "-z", old, new).split(b"\0")) - {b""}
+        local = set(git("diff", "--name-only", "-z", "HEAD").split(b"\0"))
+        conflicts = changed & local
+        if conflicts:
+            sys.exit("Review local edits before updating: " +
+                     ", ".join(os.fsdecode(p) for p in sorted(conflicts)))
+        for name in sorted(changed):
+            path = os.fsdecode(name)
+            if path.startswith("share/") and Path(path).name not in (".gitignore", ".htaccess"):
+                sys.exit("Upstream touches profile data: " + path)
+            if path.endswith(".php") and git("ls-tree", new, "--", path).startswith(b"100"):
+                result = subprocess.run(["/usr/bin/php", "-n", "-l"],
+                                        input=git("show", new + ":" + path),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    sys.exit("PHP syntax check failed: " + path)
+        print(old[:12], "->", new[:12], flush=True)
+        if not check:
+            git("update-ref", "refs/rutorrent-update/previous", old)
+            git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore",
+                "--no-stat", new, capture=False)
+            print("Updated to", new[:12])
+    if check:
+        print("Check only. No deployed files changed.")
+        return
+    tmp = STATE / "last-success.tmp"
+    tmp.write_text(today.isoformat() + "\n")
+    tmp.replace(stamp)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit("ruTorrent update failed: " + str(exc))

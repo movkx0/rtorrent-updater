@@ -1,0 +1,111 @@
+#!/usr/bin/python3 -I
+"""Check the provider-forwarded rTorrent port and maintain wg0-only UFW rules."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+CONFIG = Path('/etc/wireguard/wg0.conf')
+DEFAULTS = Path('/etc/default/ufw')
+UFW = '/usr/sbin/ufw'
+PORT = '16153'
+PROTOCOLS = ('tcp', 'udp')
+SOURCES = {4: '0.0.0.0/0', 6: '::/0'}
+
+
+def inspect_config(text):
+    # Never run a hook, print its contents or include configuration lines in errors.
+    section = None
+    sections = set()
+    mappings = set()
+    allows = set()
+    for line in text.splitlines():
+        line = line.partition('#')[0].strip().lower()
+        if line.startswith('['):
+            section = line
+            sections.add(section)
+            continue
+        key, _, value = line.partition('=')
+        if section != '[interface]' or key.strip() not in ('preup', 'postup'):
+            continue
+        for command in re.split(r';|&&|\|\|', value):
+            if not re.search(r'\b' + PORT + r'\b', command):
+                continue
+            protocols = set(re.findall(r'\b(?:tcp|udp)\b', command)) or {'unspecified'}
+            if re.search(r'\b(?:dnat|redirect|natpmpc|upnpc)\b', command):
+                mappings.update(protocols)
+            if (re.search(r'\bufw\s+allow\s+in\s+on\s+(?:wg0|%i)\b', command)
+                    and re.search(r'\bport\s+' + PORT + r'\b', command)):
+                allows.update(protocols)
+    if not {'[interface]', '[peer]'} <= sections:
+        raise RuntimeError('Expected [Interface] and [Peer] in /etc/wireguard/wg0.conf')
+    for kind, found in [('UFW allow', allows), ('port mapping', mappings)]:
+        print(f'wg0.conf {kind} hooks mentioning {PORT}:', ', '.join(sorted(found)) or 'none detected')
+    print(f'The VPN provider must forward TCP and UDP {PORT} to this host. '
+          'Provider-side forwarding cannot be verified from wg0.conf.')
+
+
+def ufw(*args):
+    return subprocess.check_output([UFW, *args], text=True, env=dict(os.environ, LC_ALL='C'))
+
+
+def missing_rules(status):
+    if 'Status: active' not in status.splitlines():
+        raise RuntimeError('UFW is inactive. Review access rules and enable UFW before installing.')
+    # Read the C-locale columns from "ufw status verbose". A route rule is FWD,
+    # not IN. An IPv6 destination includes "(v6)" before the interface name.
+    missing = {(family, proto) for family in SOURCES for proto in PROTOCOLS}
+    for line in status.splitlines():
+        entry = ' '.join(line.partition('#')[0].split())
+        match = re.fullmatch(
+            r'(\S+)( \(v6\))?( on wg0)? (ALLOW|DENY|REJECT|LIMIT) IN Anywhere(?: \(v6\))?(?: \(log(?:-all)?\))?',
+            entry)
+        if not match:
+            continue
+        dest, v6, interface, action = match.groups()
+        port, _, protocol = dest.partition('/')
+        family = 6 if v6 else 4
+        if port not in (PORT, 'Anywhere') or (protocol and protocol not in PROTOCOLS):
+            continue
+        for proto in (protocol,) if protocol else PROTOCOLS:
+            if action != 'ALLOW' and (family, proto) in missing:
+                raise RuntimeError(f'Conflicting UFW {action} for IPv{family} {PORT}/{proto}. '
+                                   'Review rule order before installing.')
+            if interface and port == PORT:
+                missing.discard((family, proto))
+    return sorted(missing)
+
+
+def verify(mode):
+    inspect_config(CONFIG.read_text(errors='replace'))
+    if not re.search(r'''(?im)^\s*IPV6\s*=\s*["']?yes["']?\s*(?:#.*)?$''', DEFAULTS.read_text()):
+        raise RuntimeError('Dual-stack wg0 requires IPV6=yes in /etc/default/ufw')
+    missing = missing_rules(ufw('status', 'verbose'))
+    if mode == 'apply' and missing:
+        # Address each family separately to preserve an existing rule and its comment.
+        subprocess.run(['/usr/bin/wg', 'show', 'wg0', 'listen-port'],
+                       check=True, stdout=subprocess.DEVNULL)
+        for family, proto in missing:
+            print(f'Allowing IPv{family} {PORT}/{proto} incoming on wg0')
+            ufw('allow', 'in', 'on', 'wg0', 'proto', proto, 'from', SOURCES[family],
+                'to', 'any', 'port', PORT, 'comment', 'rtorrent-updater')
+        missing = missing_rules(ufw('status', 'verbose'))
+    if missing:
+        rules = ', '.join(f'IPv{family} {PORT}/{proto}' for family, proto in missing)
+        if mode == 'plan':
+            print('Installer would add incoming wg0 rules for', rules)
+            return
+        raise RuntimeError('Missing incoming wg0 rules for ' + rules)
+    print(f'UFW allows TCP and UDP {PORT} on wg0 for IPv4 and IPv6.')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2 or sys.argv[1] not in ('check', 'plan', 'apply'):
+        sys.exit('Usage: rtorrent-wg check|plan|apply')
+    if os.geteuid() != 0:
+        sys.exit('Run rtorrent-wg through sudo or systemd.')
+    try:
+        verify(sys.argv[1])
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit('rtorrent-wg: ' + str(error))

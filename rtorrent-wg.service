@@ -1,0 +1,16 @@
+[Unit]
+Description=Ensure rTorrent peer traffic is allowed on wg0
+Requisite=wg-quick@wg0.service
+After=wg-quick@wg0.service ufw.service
+Before=rtorrent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/rtorrent-wg apply
+TimeoutStartSec=90s
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=wg-quick@wg0.service

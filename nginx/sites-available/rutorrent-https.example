@@ -1,0 +1,16 @@
+# Replace the example hostname and certificate paths before enabling.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name rutorrent.example.org;
+    return 301 https://rutorrent.example.org$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name rutorrent.example.org;
+    ssl_certificate     /etc/letsencrypt/live/rutorrent.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/rutorrent.example.org/privkey.pem;
+    include /etc/nginx/snippets/rutorrent-web.conf;
+}
