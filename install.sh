@@ -4,17 +4,22 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 if ((EUID == 0)); then echo "Run as your normal account, without sudo." >&2; exit 1; fi
 usage() {
-    echo "Usage: bash install.sh [--check] [--user ACCOUNT]" >&2
+    echo "Usage: bash install.sh [--check] [--user ACCOUNT] [--public-url URL]" >&2
     exit 2
 }
 check_only=false
 daemon_user=
+public_url=
 while (( $# )); do
     case $1 in
         --check) check_only=true ;;
         --user)
             [[ -n ${2-} && -z $daemon_user ]] || usage
             daemon_user=$2
+            shift ;;
+        --public-url)
+            [[ -n ${2-} && $2 != -* && -z $public_url ]] || usage
+            public_url=$2
             shift ;;
         *) usage ;;
     esac
@@ -32,14 +37,38 @@ if [[ -z $daemon_user ]]; then
             echo "No answer received. Use --user ACCOUNT for unattended selection." >&2
             exit 1
         fi
+        if [[ -z $public_url ]]; then
+            printf 'Public ruTorrent URL including any proxy path [Enter to keep existing settings] ' >&2
+            IFS= read -r public_url || public_url=
+        fi
     fi
     daemon_user=${daemon_user:-$current_user}
 fi
+
+# Keep credentials and query tokens out of sudo's command log.
+if [[ $public_url =~ ^[^/]*//[^/]*@ || $public_url == *'?'* || $public_url == *'#'* ]]; then
+    echo "Use a public URL without credentials, query or fragment." >&2
+    exit 1
+fi
+
+configure_proxy() {
+    sudo -u www-data /usr/bin/php -- "$1" "$public_url" /var/www/rutorrent/conf \
+        < nginx/configure-rutorrent.php
+}
+
 sudo -v
 sudo /usr/bin/python3 -I "$PWD/rtorrent-update" check-user "$daemon_user"
 sudo -u www-data env GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 \
     /usr/bin/python3 -I - --preflight < rutorrent-update
 sudo /usr/bin/python3 -I "$PWD/rtorrent-wg" plan
+if [[ -n $public_url ]]; then
+    if [[ -x /usr/bin/php ]]; then
+        configure_proxy plan
+    elif $check_only; then
+        echo "Install php-cli to preview the ruTorrent proxy settings." >&2
+        exit 1
+    fi
+fi
 if $check_only; then
     echo "Local checks finished. No updates or firewall changes applied."
     exit 0
@@ -65,6 +94,9 @@ sudo -u www-data env GIT_CONFIG_GLOBAL=/dev/null /usr/local/libexec/rutorrent-up
 backup=$(sudo mktemp -d /var/backups/rutorrent-preupdate.XXXXXXXX)
 echo "Saving a private ruTorrent snapshot in $backup"
 sudo tar --acls --xattrs -czf "$backup/rutorrent.tar.gz" -C /var/www rutorrent
+if [[ -n $public_url ]]; then
+    configure_proxy apply
+fi
 
 if [[ -d /etc/nginx ]]; then
     for example in nginx/sites-available/*.example nginx/snippets/rutorrent-web.conf; do

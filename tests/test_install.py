@@ -54,8 +54,36 @@ if [ "$1" = mktemp ]; then echo /var/backups/rutorrent-preupdate.test; fi''',
     def test_prompt_defaults_to_service_account(self):
         calls = self.install()
         self.assertIn('Which account should run the rTorrent daemon? [seedbox]', self.stderr)
+        self.assertIn('Public ruTorrent URL', self.stderr)
+        self.assertNotIn('/usr/bin/php --', calls)
         self.assertIn('rtorrent-update check-user seedbox', calls)
         self.assertIn('rtorrent-update set-user seedbox', calls)
+
+    def test_proxy_step_runs_as_web_user_after_backup(self):
+        url = 'https://web.example.org:8443/torrents/'
+        calls = self.install(answer=f'alice\n{url}\n')
+        plan = f'sudo -u www-data /usr/bin/php -- plan {url} /var/www/rutorrent/conf'
+        apply = plan.replace(' -- plan ', ' -- apply ')
+        self.assertLess(calls.index(plan), calls.index('apt-get update'))
+        self.assertLess(calls.index('sudo tar'), calls.index(apply))
+        self.assertLess(calls.index(apply), calls.index('start rutorrent-update.service'))
+
+    def test_proxy_check_only_previews_changes(self):
+        calls = self.install('--public-url', 'https://web.example.org/', '--check')
+        self.assertIn('/usr/bin/php -- plan https://web.example.org/', calls)
+        self.assertNotRegex(calls, ' -- apply |apt-get|sudo install|sudo tar|sudo systemctl')
+
+    def test_private_url_parts_never_reach_sudo(self):
+        for url in ('https://u:secret@web.example.org/', 'https://web.example.org/?key=secret'):
+            calls = self.install(answer=f'alice\n{url}\n', success=False)
+            self.assertNotIn('sudo', calls)
+            self.assertNotIn('secret', self.stderr)
+
+    def test_failed_backup_prevents_proxy_changes(self):
+        calls = self.install('--user', 'alice', '--public-url', 'https://web.example.org/',
+                             fail='tar', success=False)
+        self.assertIn('/usr/bin/php -- plan', calls)
+        self.assertNotIn('/usr/bin/php -- apply', calls)
 
     def test_end_of_input_cancels_installation(self):
         calls = self.install(answer='', success=False)
@@ -83,6 +111,8 @@ if [ "$1" = mktemp ]; then echo /var/backups/rutorrent-preupdate.test; fi''',
         self.assertEqual(self.install('--check', 'extra', success=False), '')
         self.assertEqual(self.install('--unknown', success=False), '')
         self.assertEqual(self.install('--user', success=False), '')
+        self.assertEqual(self.install('--public-url', success=False), '')
+        self.assertEqual(self.install('--public-url', '--check', success=False), '')
 
     def test_snapshot_and_firewall_precede_updates(self):
         calls = self.install()

@@ -71,6 +71,18 @@ group. If the restart, identity check or live checks fail, the updater tries
 to restore the previous account and binary. Keeping the current account
 causes no extra restart.
 
+The next prompt asks for the public ruTorrent URL. Enter the full browser URL,
+including any port or path prefix, to configure ruTorrent for Nginx. Press
+Enter to leave the web settings alone. With --user or --check, supply
+--public-url explicitly to include this step. Preview it before installing.
+
+    bash install.sh --check --public-url https://web.example.org/torrents/
+    bash install.sh --user seedbox --public-url https://web.example.org/torrents/
+
+The preview needs PHP CLI. Use an HTTP or HTTPS URL without login details,
+query parameters or a fragment. This step configures ruTorrent only. Set
+up the corresponding Nginx site, TLS and authentication separately.
+
 Review the APT transaction. The installer adds build dependencies, installs
 php-cli if /usr/bin/php is missing, creates a non-login rtorrent-build user
 and installs root-owned programs and units. It fetches and checks ruTorrent,
@@ -117,8 +129,19 @@ Disabling that unit stops future repairs. To remove rules, inspect
 sudo ufw status numbered and delete only entries labelled rtorrent-updater,
 rechecking numbers after each deletion.
 
-Nginx examples
---------------
+ruTorrent proxy settings and Nginx examples
+------------------------------------------
+
+After the private backup, the optional URL step runs as www-data and updates
+/var/www/rutorrent/conf/config.local.php. It sets the public base for feed
+links, enables CSRF checks, adds the public hostname to the existing allowed
+origins and selects SCGI on 127.0.0.1:5000. The upstream conf/config.php
+must load config.local.php and remains untouched by the installer.
+
+Keep personal settings outside the lines marked BEGIN and END rtorrent-updater
+nginx. Reinstalling with a different URL replaces only that block. To undo
+the overrides, remove the marked block or recover the previous local file
+from the private snapshot. See nginx/README.md for details.
 
 On a host with /etc/nginx, the installer copies missing files from
 nginx/sites-available/ and nginx/snippets/ into matching directories under
@@ -230,7 +253,7 @@ Offline tests
 -------------
 
 From a normal login account with Python 3, Git and PHP CLI, run the tests
-below. They use temporary Git checkouts and simulate privileged commands,
-systemd, network interfaces, UFW and SCGI.
+below. They use temporary Git checkouts and PHP configuration files and
+simulate privileged commands, systemd, network interfaces, UFW and SCGI.
 
     python3 -B -m unittest discover -s tests
